@@ -101,12 +101,16 @@ export class GhostPRFlagClient {
         : await this.client.getEnvironmentFlags();
 
       const rawThreshold = flags.getFeatureValue('confidence_threshold');
+      const allDefaulted =
+        flags.getFlag('confidence_threshold') instanceof DefaultFlag &&
+        flags.getFlag('allow_write_tools') instanceof DefaultFlag &&
+        flags.getFlag('enable_hindsight_fallback') instanceof DefaultFlag;
 
       return {
         confidenceThreshold: parseConfidenceThreshold(rawThreshold),
         allowWriteTools: flags.isFeatureEnabled('allow_write_tools'),
         enableHindsightFallback: flags.isFeatureEnabled('enable_hindsight_fallback'),
-        source: 'flagsmith',
+        source: allDefaulted ? 'defaults' : 'flagsmith',
       };
     } catch (err) {
       console.error('⚠ Flagsmith evaluation failed, using defaults:', err);
