@@ -260,3 +260,5 @@ flowchart LR
 | `apps/dashboard` | Next.js dashboard for browsing decision health and retrieval logs. |
 | `packages/db` | SQLite schema, migrations, and seed scripts (`SEED_DEMO` controls demo data). |
 | `packages/shared-types` | Shared TypeScript definitions across all apps. |
+
+> **Why is `data/GhostPR.db` committed?** It is used intentionally as a small (~48 KB), read-mostly snapshot of public PR decisions so zero-infra Render hosting and fresh clones work out of the box without an external DB or `GROQ_API_KEY`. See [data/README.md](data/README.md) for the exact tradeoffs (binary diffs, ephemeral Render runtime writes) and migration options.

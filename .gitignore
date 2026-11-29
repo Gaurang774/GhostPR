@@ -1,6 +1,9 @@
 node_modules/
 dist/
 .env
+# Ignore local SQLite databases by default; data/GhostPR.db is intentionally
+# force-tracked by .github/workflows/ingest.yml as a read-mostly CI snapshot
+# for zero-infra hosting and local onboarding (see data/README.md).
 *.db
 .turbo/
 .next/
