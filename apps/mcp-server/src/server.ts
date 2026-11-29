@@ -17,6 +17,7 @@
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import type { Database } from 'sql.js';
 import type { HindsightClient } from './memory/hindsightClient.js';
+import type { GhostPRFlagClient } from './flags/flagsmith.js';
 
 import {
   getFileDecisions,
@@ -38,10 +39,25 @@ import {
 export interface CreateServerOptions {
   db: Database;
   hindsight: HindsightClient | null;
+  flags?: GhostPRFlagClient;
+}
+
+async function getWriteToolDisabledResponse(flags?: GhostPRFlagClient) {
+  if (!flags) return null;
+  const activeFlags = await flags.getFlags();
+  if (activeFlags.allowWriteTools) return null;
+  return {
+    content: [
+      {
+        type: 'text' as const,
+        text: 'Write tools are currently disabled via Flagsmith feature flag (allow_write_tools=false).',
+      },
+    ],
+  };
 }
 
 export function createServer(options: CreateServerOptions): McpServer {
-  const { db, hindsight } = options;
+  const { db, hindsight, flags } = options;
 
   const server = new McpServer({
     name: 'GhostPR',
@@ -59,7 +75,7 @@ export function createServer(options: CreateServerOptions): McpServer {
     async (args: any) => {
       try {
         const validated = GetFileDecisionsInputSchema.parse(args);
-        const result = await getFileDecisions(validated, db, hindsight);
+        const result = await getFileDecisions(validated, db, hindsight, flags);
 
         return {
           content: [
@@ -95,6 +111,8 @@ export function createServer(options: CreateServerOptions): McpServer {
     MarkDeprecatedInputSchema.shape as any,
     async (args: any) => {
       try {
+        const disabled = await getWriteToolDisabledResponse(flags);
+        if (disabled) return disabled;
         const validated = MarkDeprecatedInputSchema.parse(args);
         const result = markDeprecated(validated, db);
 
@@ -132,6 +150,8 @@ export function createServer(options: CreateServerOptions): McpServer {
     IgnoreDecisionInputSchema.shape as any,
     async (args: any) => {
       try {
+        const disabled = await getWriteToolDisabledResponse(flags);
+        if (disabled) return disabled;
         const validated = IgnoreDecisionInputSchema.parse(args);
         const result = ignoreDecision(validated, db);
 

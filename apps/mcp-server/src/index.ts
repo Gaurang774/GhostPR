@@ -27,7 +27,7 @@ async function main(): Promise<void> {
     return;
   }
 
-  const server = createServer({ db: runtime.db, hindsight: runtime.hindsight });
+  const server = createServer({ db: runtime.db, hindsight: runtime.hindsight, flags: runtime.flags });
   const transport = new StdioServerTransport();
 
   console.error('📡 Connecting to STDIO transport...');

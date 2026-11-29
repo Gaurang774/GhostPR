@@ -14,6 +14,7 @@ import { v4 as uuidv4 } from 'uuid';
 import type { Database } from 'sql.js';
 import type { WarningCard, HealthStatus, DecisionSource } from '@GhostPR/shared-types';
 import type { HindsightClient } from '../memory/hindsightClient.js';
+import type { GhostPRFlagClient } from '../flags/flagsmith.js';
 import { join, dirname } from 'path';
 import { existsSync } from 'fs';
 import { fileURLToPath } from 'url';
@@ -82,10 +83,16 @@ const CONFIDENCE_THRESHOLD = 0.75;
 export async function getFileDecisions(
   input: GetFileDecisionsInput,
   db: Database,
-  hindsight: HindsightClient | null
+  hindsight: HindsightClient | null,
+  flagClient?: GhostPRFlagClient
 ): Promise<string> {
   const { file, module, intent } = input;
   const normalizedFile = normalizeFilePath(file);
+  const activeFlags = flagClient
+    ? await flagClient.getFlags({ module, intent })
+    : null;
+  const confidenceThreshold = activeFlags?.confidenceThreshold ?? CONFIDENCE_THRESHOLD;
+  const allowHindsightFallback = activeFlags?.enableHindsightFallback ?? true;
 
   // 1. Query SQLite for decisions matching file + module
   const rows = db.exec(
@@ -136,8 +143,8 @@ export async function getFileDecisions(
       // Non-fatal — log failure should not block the tool response
     }
 
-    // Optionally check Hindsight for semantic matches
-    if (hindsight) {
+    // Optionally check Hindsight for semantic matches (gated by Flagsmith flag)
+    if (hindsight && allowHindsightFallback) {
       try {
         const hindsightResult = await hindsight.recall(
           `${normalizedFile} ${module} ${intent}`,
@@ -170,7 +177,7 @@ export async function getFileDecisions(
       author: d.source_author,
       refNumber: d.source_ref,
     } as DecisionSource,
-    isHighConfidence: d.confidence > CONFIDENCE_THRESHOLD,
+    isHighConfidence: d.confidence > confidenceThreshold,
   }));
 
   // 4. Log 'retrieved' action for each decision (Rule 13)

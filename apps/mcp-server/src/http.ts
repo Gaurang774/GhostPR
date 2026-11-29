@@ -103,9 +103,16 @@ export async function startHttpServer(runtime: McpRuntime): Promise<void> {
       transport: 'streamable-http',
       mcpEndpoint: mcpPath,
       healthEndpoint: '/health',
+      flagsEndpoint: '/flags',
       authMode,
       oauthEnabled: authMode !== 'open',
+      flagsmithEnabled: runtime.flags.isConfigured,
     });
+  });
+
+  app.get('/flags', async (_req, res) => {
+    const activeFlags = await runtime.flags.getFlags();
+    res.json(activeFlags);
   });
 
   app.get('/health', (_req, res) => {
@@ -168,7 +175,7 @@ export async function startHttpServer(runtime: McpRuntime): Promise<void> {
   mcpMiddleware.push(express.json({ limit: '1mb' }));
 
   const handleMcp = async (req: Request, res: Response): Promise<void> => {
-    const mcpServer = createServer({ db: runtime.db, hindsight: runtime.hindsight });
+    const mcpServer = createServer({ db: runtime.db, hindsight: runtime.hindsight, flags: runtime.flags });
     const transport = new StreamableHTTPServerTransport({
       sessionIdGenerator: undefined, // Stateless mode for cloud/remote MCP clients
     });

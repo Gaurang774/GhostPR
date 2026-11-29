@@ -13,6 +13,7 @@ import dotenv from 'dotenv';
 import type { Database } from 'sql.js';
 
 import { HindsightClient } from './memory/hindsightClient.js';
+import { GhostPRFlagClient } from './flags/flagsmith.js';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 
@@ -30,6 +31,7 @@ function findWorkspaceRoot(startDir: string): string {
 export interface McpRuntime {
   db: Database;
   hindsight: HindsightClient | null;
+  flags: GhostPRFlagClient;
   workspaceRoot: string;
   databasePath: string;
   onBeforeShutdown: (hook: () => Promise<void> | void) => void;
@@ -100,12 +102,19 @@ export async function initRuntime(): Promise<McpRuntime> {
   const hindsightApiKey = process.env['HINDSIGHT_API_KEY'];
   const hindsightBankUrl = process.env['HINDSIGHT_BANK_URL'];
   const hasHindsight = !!(hindsightApiKey && hindsightBankUrl);
+  const flagsmithKey = process.env['FLAGSMITH_ENVIRONMENT_KEY'];
+  const flagsmithApiUrl = process.env['FLAGSMITH_API_URL'];
+  const flags = new GhostPRFlagClient({
+    environmentKey: flagsmithKey,
+    apiUrl: flagsmithApiUrl,
+  });
 
   console.error('');
   console.error('🚀 GhostPR MCP Server starting...');
   console.error(`   Workspace: ${workspaceRoot}`);
   console.error(`   Database:  ${databasePath}`);
   console.error(`   Hindsight: ${hasHindsight ? 'connected' : 'not configured'}`);
+  console.error(`   Flagsmith: ${flags.isConfigured ? 'enabled' : 'defaults (not configured)'}`);
   console.error('');
 
   const db = await openDatabase(workspaceRoot, databasePath);
@@ -168,6 +177,7 @@ export async function initRuntime(): Promise<McpRuntime> {
   return {
     db,
     hindsight,
+    flags,
     workspaceRoot,
     databasePath,
     onBeforeShutdown: (hook) => {
