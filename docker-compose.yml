@@ -87,9 +87,12 @@ services:
       - NODE_ENV=production
       - PORT=8080
       - DATABASE_PATH=/app/data/GhostPR.db
+      - MCP_AUTH_MODE=${MCP_AUTH_MODE:-public}
       - MCP_AUTH_TOKEN=${MCP_AUTH_TOKEN:-}
       - HINDSIGHT_API_KEY=${HINDSIGHT_API_KEY:-}
       - HINDSIGHT_BANK_URL=${HINDSIGHT_BANK_URL:-}
+      - FLAGSMITH_ENVIRONMENT_KEY=${FLAGSMITH_ENVIRONMENT_KEY:-}
+      - FLAGSMITH_API_URL=${FLAGSMITH_API_URL:-https://edge.api.flagsmith.com/api/v1/}
     env_file:
       - .env
     healthcheck:
@@ -99,5 +102,39 @@ services:
       retries: 3
       start_period: 10s
 
+  # ── Optional Step 5: Self-hosted Open-Source Flagsmith (`--profile flagsmith`)
+  # Start with: docker compose --profile flagsmith up
+  # Open http://localhost:8000 to create an environment key, then set
+  # FLAGSMITH_API_URL=http://flagsmith:8000/api/v1/ in .env.
+  flagsmith-postgres:
+    image: postgres:15.5-alpine
+    profiles: ["flagsmith"]
+    restart: unless-stopped
+    environment:
+      POSTGRES_PASSWORD: ${FLAGSMITH_DB_PASSWORD:-flagsmith}
+      POSTGRES_DB: flagsmith
+    volumes:
+      - flagsmith_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d flagsmith"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  flagsmith:
+    image: docker.flagsmith.com/flagsmith/flagsmith:latest
+    profiles: ["flagsmith"]
+    restart: unless-stopped
+    depends_on:
+      flagsmith-postgres:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: "postgresql://postgres:${FLAGSMITH_DB_PASSWORD:-flagsmith}@flagsmith-postgres:5432/flagsmith"
+      DJANGO_ALLOWED_HOSTS: "*"
+      ENV: "prod"
+    ports:
+      - "${FLAGSMITH_PORT:-8000}:8000"
+
 volumes:
   ghostpr_data:
+  flagsmith_pgdata:
