@@ -66,7 +66,8 @@ Try asking your AI:
 1. **Automatic Ingestion:** GhostPR scans your GitHub Pull Requests and issues, using Groq LLM to extract key technical decisions (ignoring casual chat, typos, and simple bug fixes) and stores them in a local SQLite database.
 2. **IDE Integration (MCP):** Using the Model Context Protocol (MCP), GhostPR integrates natively into your IDE. Before the AI makes an edit to any file in your workspace, it queries the GhostPR database.
 3. **Pre-Edit Warnings:** If a file has decision history, the AI is presented with a context warning containing the Decision, Reason, Expected Outcome, and Lesson. The AI respects this context during edits.
-4. **Time Decay & Verification:** Decisions decay over time (Active 🟢 -> Questionable 🟡 -> Deprecated 🔴). If subsequent PR diffs confirm or contradict the choice, the system revalidates or deprecates the record automatically.
+4. **Graph-Aware Impact (Optional CodeGraph):** If `.codegraph/codegraph.db` exists locally (created via `codegraph init`), GhostPR reads the AST call/import graph via Node's built-in `node:sqlite` to also surface PR decisions on **connected callers & dependencies** — and checks dependent callers during PR signal scanning.
+5. **Time Decay & Verification:** Decisions decay over time (Active 🟢 -> Questionable 🟡 -> Deprecated 🔴). If subsequent PR diffs confirm or contradict the choice, the system revalidates or deprecates the record automatically.
 
 ---
 
@@ -137,12 +138,14 @@ The repo ships `.vscode/mcp.json` (uses `${workspaceFolder}`, so it works at any
 
 > Note: `github.copilot.chat.mcpServers` in `settings.json` is **not** a valid setting — VS Code MCP servers are configured via `.vscode/mcp.json` or your User `mcp.json` only.
 
-#### Self-Hosted Streamable HTTP / Render
+#### Self-Hosted Streamable HTTP / Render + Flagsmith Controls
 To run the MCP server over HTTP instead of STDIO (e.g. for remote clients like Gemini or cloud hosting):
 ```bash
-pnpm run mcp:http   # listens on http://0.0.0.0:8080/mcp (health: /health)
+pnpm run mcp:http   # listens on http://0.0.0.0:8080/mcp (health: /health, flags: /flags)
 ```
-Control auth with `MCP_AUTH_MODE` (`public` for one-click OAuth, `token` to require `MCP_AUTH_TOKEN`, or `open` for no auth). A Render Blueprint is also included in `render.yaml`.
+- **Auth:** Control auth with `MCP_AUTH_MODE` (`public` for one-click OAuth 2.1, `token` to require `MCP_AUTH_TOKEN`, or `open` for no auth). A Render Blueprint is included in `render.yaml`.
+- **Flagsmith Runtime Flags (Optional):** Set `FLAGSMITH_ENVIRONMENT_KEY` (Flagsmith Cloud or self-hosted via `docker compose --profile flagsmith up` + `FLAGSMITH_API_URL`) to dynamically tune `confidence_threshold`, toggle `allow_write_tools` (`markDeprecated`/`ignoreDecision`), and gate `enable_hindsight_fallback`. Inspect live values at `GET /flags`.
+- **CodeGraph Impact Warnings (Optional):** Run `codegraph init` in your repo to generate `.codegraph/codegraph.db` — GhostPR automatically detects it with zero extra dependencies and adds caller/dependency context to `getFileDecisions` and PR signal scanning (gracefully skipped if absent).
 
 **Troubleshooting** (Command Palette → **MCP: List Servers** → GhostPR → **Show Output** for the server's stderr):
 | Message | Fix |
@@ -241,13 +244,16 @@ flowchart LR
     GH[GitHub PRs / Issues] -->|fetch| ING[apps/ingestion]
     ING -->|extract decisions| GROQ[Groq LLM]
     ING -->|write| DB[(SQLite<br/>data/GhostPR.db)]
-    DB --> MCP[apps/mcp-server<br/>STDIO / MCP]
+    CG[(.codegraph/codegraph.db<br/>optional call graph)] -.->|caller/dependency context| ING
+    CG -.->|impacted decisions| MCP[apps/mcp-server<br/>STDIO & Streamable HTTP]
+    FS[Flagsmith<br/>optional flags & config] -.->|thresholds & kill-switches| MCP
+    DB --> MCP
     DB --> DASH[apps/dashboard<br/>Next.js]
-    MCP -->|warning cards| IDE[Agentic IDE<br/>Cursor / Claude Code]
+    MCP -->|OAuth 2.1 / warning cards| IDE[Gemini / Copilot / Cursor / Claude]
     DASH -->|decision health UI| USER[Developer]
 
     subgraph shared
-      TYPES[packages/shared-types]
+      TYPES[packages/shared-types<br/>types + codegraph reader]
       DBPKG[packages/db<br/>schema · migrate · seed]
     end
     DBPKG -.-> DB
@@ -255,10 +261,10 @@ flowchart LR
 
 | Path | Responsibility |
 | --- | --- |
-| `apps/ingestion` | CLI pipeline that fetches PRs, extracts decisions via Groq, and scores health. |
-| `apps/mcp-server` | STDIO MCP server that surfaces decision context to the IDE. |
+| `apps/ingestion` | CLI pipeline that fetches PRs, extracts decisions via Groq, and scans direct + CodeGraph caller signals. |
+| `apps/mcp-server` | STDIO + Streamable HTTP / OAuth 2.1 MCP server with Flagsmith runtime flags and CodeGraph-aware decision lookup. |
 | `apps/dashboard` | Next.js dashboard for browsing decision health and retrieval logs. |
 | `packages/db` | SQLite schema, migrations, and seed scripts (`SEED_DEMO` controls demo data). |
-| `packages/shared-types` | Shared TypeScript definitions across all apps. |
+| `packages/shared-types` | Shared TypeScript definitions and zero-dependency `.codegraph/codegraph.db` reader (`@GhostPR/shared-types/codegraph`). |
 
 > **Why is `data/GhostPR.db` committed?** It is used intentionally as a small (~48 KB), read-mostly snapshot of public PR decisions so zero-infra Render hosting and fresh clones work out of the box without an external DB or `GROQ_API_KEY`. See [data/README.md](data/README.md) for the exact tradeoffs (binary diffs, ephemeral Render runtime writes) and migration options.

@@ -19,3 +19,5 @@ run-pnpm.bat
 run.ps1
 pnpm-preload.js
 pnpm-wrapper.js
+# Local CodeGraph SQLite index (created by `codegraph init`)
+.codegraph/
