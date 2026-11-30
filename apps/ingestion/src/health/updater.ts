@@ -9,6 +9,7 @@
 
 import type { Database } from 'sql.js';
 import type { Decision } from '@GhostPR/shared-types';
+import { getRelatedFilesFromCodeGraph } from '@GhostPR/shared-types/codegraph';
 import type { RawPR } from '../github/prFetcher.js';
 import { callGroq } from '../extractor/groqClient.js';
 
@@ -71,7 +72,8 @@ Do not output any introductory or concluding text, explanations, or quotes. Outp
 
 export async function scanPRForSignals(
   db: Database,
-  pr: RawPR
+  pr: RawPR,
+  workspaceRoot?: string
 ): Promise<{ revalidatedCount: number; deprecatedCount: number }> {
   let revalidatedCount = 0;
   let deprecatedCount = 0;
@@ -79,8 +81,30 @@ export async function scanPRForSignals(
   const revalidatedIds: string[] = [];
   const deprecatedIds: string[] = [];
 
-  for (const file of pr.changedFiles) {
-    // Find active or questionable decisions matching this exact file path
+  // Build candidate file list: direct changed files first, then CodeGraph callers (indirect impact)
+  const candidateEntries: Array<{ filePath: string; viaChangedFile?: string }> =
+    pr.changedFiles.map((f) => ({ filePath: f }));
+
+  if (workspaceRoot) {
+    const directSet = new Set(pr.changedFiles);
+    const seenIndirect = new Set<string>();
+    for (const changedFile of pr.changedFiles) {
+      const callers = await getRelatedFilesFromCodeGraph(workspaceRoot, changedFile, {
+        directions: ['caller'],
+        limit: 10,
+      });
+      for (const rel of callers) {
+        if (!directSet.has(rel.relatedFile) && !seenIndirect.has(rel.relatedFile)) {
+          seenIndirect.add(rel.relatedFile);
+          candidateEntries.push({ filePath: rel.relatedFile, viaChangedFile: changedFile });
+        }
+      }
+    }
+  }
+
+  for (const candidate of candidateEntries) {
+    const file = candidate.filePath;
+    // Find active or questionable decisions matching this file path
     const stmt = db.prepare(`
       SELECT id, file_path, summary, reason, result, created, last_validated, status, confidence
       FROM decisions
@@ -110,7 +134,10 @@ export async function scanPRForSignals(
 
       // We only scan PRs that were merged AFTER the decision was created
       if (new Date(pr.mergedAt).getTime() > new Date(createdStr).getTime()) {
-        console.log(`   📡 Scanning PR #${pr.number} for signal on: "${filePath}" (decision created ${createdStr})`);
+        const viaNote = candidate.viaChangedFile
+          ? ` (via CodeGraph caller impact from "${candidate.viaChangedFile}")`
+          : '';
+        console.log(`   📡 Scanning PR #${pr.number} for signal on: "${filePath}"${viaNote} (decision created ${createdStr})`);
 
         const signal = await classifySignal({ filePath, summary, reason, result }, pr);
 
@@ -134,7 +161,7 @@ export async function scanPRForSignals(
             ':id': logId,
             ':decisionId': decisionId,
             ':timestamp': pr.mergedAt,
-            ':result': `Revalidated by PR #${pr.number}: "${pr.title}"`
+            ':result': `Revalidated by PR #${pr.number}${viaNote}: "${pr.title}"`
           });
 
           console.log(`      ✨ CONFIRMED: Reset confidence to 0.9, updated last_validated to ${pr.mergedAt}`);
@@ -159,15 +186,14 @@ export async function scanPRForSignals(
             ':id': logId,
             ':decisionId': decisionId,
             ':timestamp': pr.mergedAt,
-            ':result': `Contradicted/Reverted by PR #${pr.number}: "${pr.title}"`
+            ':result': `Contradicted/Reverted by PR #${pr.number}${viaNote}: "${pr.title}"`
           });
 
           console.log(`      🔴 CONTRADICTED: Marked status as 'deprecated', confidence dropped to 0.2`);
           deprecatedIds.push(decisionId);
           deprecatedCount++;
         } else {
-          // NEUTRAL — log only in debug/verbose if necessary
-          // No DB change
+          // NEUTRAL — no DB change
         }
       }
     }

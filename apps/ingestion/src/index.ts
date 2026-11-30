@@ -330,9 +330,9 @@ async function main(): Promise<void> {
       }
     }
 
-    // Run signal scanner on the PR (against older decisions)
+    // Run signal scanner on the PR (against older decisions + CodeGraph callers)
     try {
-      const { revalidatedCount, deprecatedCount } = await scanPRForSignals(db, pr);
+      const { revalidatedCount, deprecatedCount } = await scanPRForSignals(db, pr, workspaceRoot);
       totalRevalidated += revalidatedCount;
       totalDeprecated += deprecatedCount;
     } catch (err) {

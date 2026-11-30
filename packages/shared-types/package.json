@@ -9,6 +9,10 @@
     ".": {
       "import": "./dist/index.js",
       "types": "./dist/index.d.ts"
+    },
+    "./codegraph": {
+      "import": "./dist/codegraph.js",
+      "types": "./dist/codegraph.d.ts"
     }
   },
   "scripts": {

@@ -13,6 +13,7 @@ import { z } from 'zod';
 import { v4 as uuidv4 } from 'uuid';
 import type { Database } from 'sql.js';
 import type { WarningCard, HealthStatus, DecisionSource } from '@GhostPR/shared-types';
+import { getRelatedFilesFromCodeGraph, type CodeGraphRelation } from '@GhostPR/shared-types/codegraph';
 import type { HindsightClient } from '../memory/hindsightClient.js';
 import type { GhostPRFlagClient } from '../flags/flagsmith.js';
 import { join, dirname } from 'path';
@@ -78,6 +79,81 @@ interface DecisionRow {
 
 const CONFIDENCE_THRESHOLD = 0.75;
 
+interface RelatedDecision {
+  relation: CodeGraphRelation;
+  card: WarningCard;
+}
+
+function mapRowToDecision(row: unknown[]): DecisionRow {
+  return {
+    id: row[0] as string,
+    file_path: row[1] as string,
+    module: row[2] as string,
+    summary: row[3] as string,
+    reason: row[4] as string,
+    result: row[5] as string,
+    lesson: row[6] as string,
+    confidence: row[7] as number,
+    status: row[8] as string,
+    source_type: row[9] as string,
+    source_url: row[10] as string,
+    source_author: row[11] as string,
+    source_ref: row[12] as number,
+  };
+}
+
+function rowToWarningCard(d: DecisionRow, threshold: number): WarningCard {
+  return {
+    decisionId: d.id,
+    filePath: d.file_path,
+    summary: d.summary,
+    reason: d.reason,
+    result: d.result,
+    lesson: d.lesson,
+    confidence: d.confidence,
+    status: d.status as HealthStatus,
+    source: {
+      type: d.source_type as 'pr' | 'issue',
+      url: d.source_url,
+      author: d.source_author,
+      refNumber: d.source_ref,
+    } as DecisionSource,
+    isHighConfidence: d.confidence > threshold,
+  };
+}
+
+async function findCodeGraphRelatedDecisions(
+  db: Database,
+  normalizedFile: string,
+  excludeIds: Set<string>,
+  threshold: number
+): Promise<RelatedDecision[]> {
+  const relations = await getRelatedFilesFromCodeGraph(workspaceRoot, normalizedFile, { limit: 10 });
+  if (relations.length === 0) return [];
+
+  const relByFile = new Map(relations.map((r) => [r.relatedFile, r]));
+  const inList = relations.map((r) => `'${escapeSQL(r.relatedFile)}'`).join(', ');
+  const rows = db.exec(
+    `SELECT id, file_path, module, summary, reason, result, lesson,
+            confidence, status, source_type, source_url, source_author, source_ref
+     FROM decisions
+     WHERE file_path IN (${inList}) AND status != 'deprecated'
+     ORDER BY confidence DESC`
+  );
+
+  if (rows.length === 0 || rows[0]!.values.length === 0) return [];
+
+  const related: RelatedDecision[] = [];
+  for (const raw of rows[0]!.values) {
+    const row = mapRowToDecision(raw);
+    if (excludeIds.has(row.id)) continue;
+    const relation = relByFile.get(row.file_path);
+    if (!relation) continue;
+    related.push({ relation, card: rowToWarningCard(row, threshold) });
+  }
+  return related;
+}
+
 // ─── Tool Implementation ─────────────────────────────────────────────────────
 
 export async function getFileDecisions(
@@ -94,7 +170,7 @@ export async function getFileDecisions(
   const confidenceThreshold = activeFlags?.confidenceThreshold ?? CONFIDENCE_THRESHOLD;
   const allowHindsightFallback = activeFlags?.enableHindsightFallback ?? true;
 
-  // 1. Query SQLite for decisions matching file + module
+  // 1. Query SQLite for exact decisions matching file + module
   const rows = db.exec(
     `SELECT id, file_path, module, summary, reason, result, lesson,
             confidence, status, source_type, source_url, source_author, source_ref
@@ -103,29 +179,24 @@ export async function getFileDecisions(
      ORDER BY confidence DESC`
   );
 
-  const decisions: DecisionRow[] = [];
-  if (rows.length > 0 && rows[0]!.values.length > 0) {
-    for (const row of rows[0]!.values) {
-      decisions.push({
-        id: row[0] as string,
-        file_path: row[1] as string,
-        module: row[2] as string,
-        summary: row[3] as string,
-        reason: row[4] as string,
-        result: row[5] as string,
-        lesson: row[6] as string,
-        confidence: row[7] as number,
-        status: row[8] as string,
-        source_type: row[9] as string,
-        source_url: row[10] as string,
-        source_author: row[11] as string,
-        source_ref: row[12] as number,
-      });
-    }
-  }
+  const decisions: DecisionRow[] =
+    rows.length > 0 && rows[0]!.values.length > 0
+      ? rows[0]!.values.map((r) => mapRowToDecision(r))
+      : [];
 
-  // 2. Rule 1 — No memory found → log the query miss, then return clean null message
-  if (decisions.length === 0) {
+  const warningCards: WarningCard[] = decisions.map((d) => rowToWarningCard(d, confidenceThreshold));
+  const exactIds = new Set(warningCards.map((c) => c.decisionId));
+
+  // 2. Check CodeGraph (.codegraph/codegraph.db) for related caller/dependency decisions
+  const relatedDecisions = await findCodeGraphRelatedDecisions(
+    db,
+    normalizedFile,
+    exactIds,
+    confidenceThreshold
+  );
+
+  // 3. Rule 1 — No direct or CodeGraph memory found → log miss, optionally check Hindsight
+  if (warningCards.length === 0 && relatedDecisions.length === 0) {
     try {
       const logStmt = db.prepare(`
         INSERT INTO agent_log (id, decision_id, action, timestamp, result)
@@ -143,7 +214,6 @@ export async function getFileDecisions(
       // Non-fatal — log failure should not block the tool response
     }
 
-    // Optionally check Hindsight for semantic matches (gated by Flagsmith flag)
     if (hindsight && allowHindsightFallback) {
       try {
         const hindsightResult = await hindsight.recall(
@@ -154,35 +224,25 @@ export async function getFileDecisions(
           return formatHindsightFallback(hindsightResult.memories, normalizedFile, module);
         }
       } catch {
-        // Hindsight unavailable — fall through to "no context" message
         console.error(`⚠ Hindsight recall failed for ${normalizedFile} — falling back to SQLite-only`);
       }
     }
     return 'No historical context found.';
   }
 
-  // 3. Format warning cards
-  const warningCards: WarningCard[] = decisions.map((d) => ({
-    decisionId: d.id,
-    filePath: d.file_path,
-    summary: d.summary,
-    reason: d.reason,
-    result: d.result,
-    lesson: d.lesson,
-    confidence: d.confidence,
-    status: d.status as HealthStatus,
-    source: {
-      type: d.source_type as 'pr' | 'issue',
-      url: d.source_url,
-      author: d.source_author,
-      refNumber: d.source_ref,
-    } as DecisionSource,
-    isHighConfidence: d.confidence > confidenceThreshold,
-  }));
-
-  // 4. Log 'retrieved' action for each decision (Rule 13)
+  // 4. Log 'retrieved' action for exact + CodeGraph-matched decisions (Rule 13)
   const now = new Date().toISOString();
-  for (const card of warningCards) {
+  const toLog: Array<{ id: string; note: string }> = [
+    ...warningCards.map((c) => ({
+      id: c.decisionId,
+      note: `Retrieved for ${intent} intent on ${normalizedFile}`,
+    })),
+    ...relatedDecisions.map((r) => ({
+      id: r.card.decisionId,
+      note: `Retrieved via CodeGraph (${r.relation.direction} ${r.relation.edgeKind}) for ${intent} intent on ${normalizedFile}`,
+    })),
+  ];
+  for (const entry of toLog) {
     try {
       const logStmt = db.prepare(`
         INSERT INTO agent_log (id, decision_id, action, timestamp, result)
@@ -190,19 +250,19 @@ export async function getFileDecisions(
       `);
       logStmt.run({
         ':id': uuidv4(),
-        ':decisionId': card.decisionId,
+        ':decisionId': entry.id,
         ':action': 'retrieved',
         ':timestamp': now,
-        ':result': `Retrieved for ${intent} intent on ${normalizedFile}`,
+        ':result': entry.note,
       });
       logStmt.free();
     } catch (err) {
-      console.error(`⚠ Failed to log retrieval for decision ${card.decisionId}:`, err);
+      console.error(`⚠ Failed to log retrieval for decision ${entry.id}:`, err);
     }
   }
 
   // 5. Format output — reason before warning (Rule 11)
-  return formatWarningCards(warningCards, normalizedFile, module, intent);
+  return formatWarningCards(warningCards, normalizedFile, module, intent, relatedDecisions);
 }
 
 // ─── Formatting ───────────────────────────────────────────────────────────────
@@ -211,13 +271,14 @@ function formatWarningCards(
   cards: WarningCard[],
   file: string,
   module: string,
-  intent: string
+  intent: string,
+  related: RelatedDecision[] = []
 ): string {
   const lines: string[] = [];
 
   lines.push(`📋 GhostPR — Decision Context for ${file} (module: ${module})`);
   lines.push(`   Intent: ${intent}`);
-  lines.push(`   Found ${cards.length} decision(s)\n`);
+  lines.push(`   Found ${cards.length} direct decision(s)${related.length > 0 ? ` + ${related.length} CodeGraph-connected decision(s)` : ''}\n`);
 
   for (const card of cards) {
     if (card.isHighConfidence) {
@@ -243,6 +304,25 @@ function formatWarningCards(
       lines.push(`   Status: ${statusEmoji(card.status)} ${card.status}`);
       lines.push(`   Decision: ${card.summary}`);
       lines.push(`   Source: ${card.source.type.toUpperCase()} #${card.source.refNumber}`);
+      lines.push(`${'─'.repeat(60)}`);
+      lines.push('');
+    }
+  }
+
+  if (related.length > 0) {
+    lines.push(`🔗 Related Decisions via CodeGraph (Callers & Dependencies)`);
+    for (const { relation, card } of related) {
+      const relationDesc =
+        relation.direction === 'caller'
+          ? `calls/imports ${file} (${relation.edgeKind})`
+          : `dependency of ${file} (${relation.edgeKind})`;
+      lines.push(`${'─'.repeat(60)}`);
+      lines.push(`   File:       ${card.filePath}  [${relationDesc}]`);
+      lines.push(`   Status:     ${statusEmoji(card.status)} ${card.status} (${(card.confidence * 100).toFixed(0)}% confidence)`);
+      lines.push(`   📌 Decision: ${card.summary}`);
+      lines.push(`   💡 Reason:   ${card.reason}`);
+      lines.push(`   🎓 Lesson:   ${card.lesson}`);
+      lines.push(`   📎 Source:   ${card.source.type.toUpperCase()} #${card.source.refNumber}`);
       lines.push(`${'─'.repeat(60)}`);
       lines.push('');
     }
